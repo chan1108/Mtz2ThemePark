@@ -5,6 +5,8 @@ import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.Signature;
+import android.content.pm.SigningInfo;
 import android.database.Cursor;
 import android.graphics.BitmapFactory;
 import android.net.Uri;
@@ -29,6 +31,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Arrays;
+import java.util.HashSet;
 
 /** 主界面：选 mtz → 转换 → 安装或另存 APK。 */
 public class MainActivity extends Activity {
@@ -45,6 +49,8 @@ public class MainActivity extends Activity {
     private Converter.Result lastResult;
     /** 等待系统安装器装好的版本号；-1 表示没有待确认的安装。 */
     private long pendingVersion = -1;
+    /** 已打开系统卸载确认，回来后检查旧图标包是否已卸载。 */
+    private boolean awaitingUninstall;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -55,7 +61,51 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        reportIfInstalled();
+        if (awaitingUninstall) continueAfterUninstall();
+        else reportIfInstalled();
+    }
+
+    private void continueAfterUninstall() {
+        awaitingUninstall = false;
+        if (lastResult == null) return;
+        if (isInstalled(lastResult.packageName)) {
+            statusText.append("\n\n旧图标包还在，新图标包无法覆盖安装。卸载旧图标包后再点“安装到手机”。");
+            return;
+        }
+        statusText.append("\n\n旧图标包已卸载，正在安装新图标包。");
+        launchInstaller();
+    }
+
+    private boolean isInstalled(String packageName) {
+        try {
+            getPackageManager().getPackageInfo(packageName, 0);
+            return true;
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+    }
+
+    /**
+     * 已装的图标包和新生成的签名不同时，系统会拒绝覆盖安装。
+     * 签名密钥绑定在手机硬件上：换机迁移或重装本应用后都会换新密钥。
+     */
+    private boolean signerMismatch(String packageName, File apk) {
+        PackageManager pm = getPackageManager();
+        PackageInfo installed;
+        try {
+            installed = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES);
+        } catch (PackageManager.NameNotFoundException e) {
+            return false;
+        }
+        PackageInfo archive = pm.getPackageArchiveInfo(apk.getPath(), PackageManager.GET_SIGNING_CERTIFICATES);
+        if (archive == null) return false;
+        return !signers(installed.signingInfo).equals(signers(archive.signingInfo));
+    }
+
+    private static HashSet<Signature> signers(SigningInfo info) {
+        HashSet<Signature> set = new HashSet<>();
+        if (info != null && info.getApkContentsSigners() != null) set.addAll(Arrays.asList(info.getApkContentsSigners()));
+        return set;
     }
 
     /** 系统安装器不返回结果，所以回到应用时检查图标包版本来判断是否装好。 */
@@ -216,6 +266,18 @@ public class MainActivity extends Activity {
             startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
             return;
         }
+        if (signerMismatch(lastResult.packageName, lastResult.apk)) {
+            statusText.append("\n\n手机上已有的图标包签名不同（换机迁移或重装过本应用都会这样），不能直接覆盖。"
+                    + "请在接下来的系统窗口里确认卸载旧图标包，卸载后会自动安装新的。"
+                    + "装好后需要在 Theme Park 里重新选择图标包并应用。");
+            awaitingUninstall = true;
+            startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + lastResult.packageName)));
+            return;
+        }
+        launchInstaller();
+    }
+
+    private void launchInstaller() {
         File apk = lastResult.apk;
         PackageInfo archive = getPackageManager().getPackageArchiveInfo(apk.getPath(), 0);
         pendingVersion = archive != null ? archive.getLongVersionCode() : -1;
